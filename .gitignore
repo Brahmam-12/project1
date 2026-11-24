@@ -1,0 +1,11 @@
+node_modules/
+coverage/
+.env
+*.log
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
