@@ -1,0 +1,76 @@
+# {{ .Values.xxx }} = take the value "xxx" from values.yaml / values-<env>.yml / --set
+# No namespace here: it comes from  helm ... -n dev / staging / prod
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: task-api-app
+  labels:
+    app: api-app
+
+spec:
+  replicas: {{ .Values.replicas }}
+
+  # Update pods one by one, never fewer than "replicas" running
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0   # never remove an old pod before a new one is Ready
+      maxSurge: 1         # start 1 extra pod during the update
+
+  # Which pods belong to this Deployment (must match the pod labels below)
+  selector:
+    matchLabels:
+      app: api-app
+
+  template:
+    metadata:
+      labels:
+        app: api-app
+
+    spec:
+      # Run as the "node" user (uid 1000) from the Dockerfile, never as root
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+
+      containers:
+        - name: task-api
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+
+          ports:
+            - containerPort: 3000
+
+          env:
+            - name: APP_VERSION                   # GET /version shows this
+              value: "{{ .Values.image.tag }}"
+
+          # Ready to receive traffic? (if not -> no traffic is sent to this pod)
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 3000
+            initialDelaySeconds: 3
+            periodSeconds: 5
+
+          # Still alive? (if not -> Kubernetes restarts the container)
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+
+          resources:
+            requests:
+              cpu: {{ .Values.resources.requests.cpu }}
+              memory: {{ .Values.resources.requests.memory }}
+            limits:
+              cpu: {{ .Values.resources.limits.cpu }}
+              memory: {{ .Values.resources.limits.memory }}
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true   # nobody can change files inside the container
+            capabilities:
+              drop: ["ALL"]

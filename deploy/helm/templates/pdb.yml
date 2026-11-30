@@ -1,0 +1,13 @@
+# Only created when pdb.enabled is true (values-prod.yml)
+{{ if .Values.pdb.enabled }}
+# PodDisruptionBudget = during node maintenance, keep at least 2 pods running
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: task-api-app
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: api-app
+{{ end }}

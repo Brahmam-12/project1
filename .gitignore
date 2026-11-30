@@ -9,3 +9,22 @@ coverage/
 *.tfstate.*
 *.tfplan
 crash.log
+tfplan
+plan.txt
+.terraform.tfstate.lock.info
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Keys / credentials - never commit
+*.pem
+*.ppk
+*.key
+*.p12
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

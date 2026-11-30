@@ -1,0 +1,15 @@
+# Service = a fixed name + IP in front of the pods (pods come and go, the Service stays)
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-app
+  labels:
+    app: api-app
+
+spec:
+  type: ClusterIP      # only reachable inside the cluster (test with kubectl port-forward)
+  selector:
+    app: api-app       # send traffic to pods with this label (same as in deployment.yml)
+  ports:
+    - port: 80         # callers use port 80
+      targetPort: 3000 # the container listens on 3000

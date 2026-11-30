@@ -1,0 +1,20 @@
+# DEFAULT values for every environment.
+# values-<env>.yml overrides only what is different.
+# The pipeline sets the image:  --set image.repository=<ECR URL> --set image.tag=<short SHA>
+
+replicas: 1
+
+image:
+  repository: ""   # ECR URL - set by the pipeline
+  tag: ""          # short commit SHA - set by the pipeline
+
+resources:
+  requests:        # what Kubernetes reserves for the pod
+    cpu: 50m
+    memory: 64Mi
+  limits:          # hard maximum (more memory = pod killed)
+    cpu: 200m
+    memory: 128Mi
+
+pdb:
+  enabled: false   # PodDisruptionBudget - only in prod

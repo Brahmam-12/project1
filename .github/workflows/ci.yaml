@@ -1,0 +1,326 @@
+name: CI/CD
+
+# PR           -> test, image (build + Trivy). Nothing is pushed or deployed.
+# push to main -> test, sonarqube, image (+ push to ECR) -> dev -> staging (+ smoke test) -> prod (approval)
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # PRs: a new commit cancels the old run (nobody needs the old result).
+  # main: NEVER cancel - killing a half-finished deploy is dangerous. Runs wait in a queue.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1 - lint + tests. Runs in GitHub's cloud (ubuntu-latest).
+  # ---------------------------------------------------------------------------
+  test:
+    name: Lint and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Unit tests with coverage
+        run: npm run test:coverage # writes coverage/lcov.info
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: coverage/ # relative to the repo - NOT /coverage (= root of the disk)
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Job 2 - SonarQube analysis + quality gate.
+  # SonarQube runs on an EC2 machine with a public IP (port 9000).
+  # ---------------------------------------------------------------------------
+  sonarqube:
+    name: SonarQube quality gate
+    needs: test # only after lint + tests passed (and coverage exists)
+    # Community Build analyses only the main branch (PR/branch analysis = paid editions),
+    # so run it after a merge to main, not on pull requests.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest # SonarQube has a public IP, so GitHub's cloud runners can reach it
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # full history: Sonar uses git blame to find "new code"
+
+      - name: Download coverage report from the test job
+        uses: actions/download-artifact@v8
+        with:
+          name: coverage
+          path: coverage/
+
+      - name: SonarQube scan
+        uses: SonarSource/sonarqube-scan-action@v8
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}       # GitHub secret, never in the file
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }} # stored as a secret (it is masked as *** in logs)
+        with:
+          # Every -D line = one Sonar setting (instead of a sonar-project.properties file)
+          args: >
+            -Dsonar.projectKey=task-api
+            -Dsonar.projectName=task-api
+            -Dsonar.sources=src
+            -Dsonar.tests=test
+            -Dsonar.sourceEncoding=UTF-8
+            -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
+            -Dsonar.qualitygate.wait=true
+            -Dsonar.qualitygate.timeout=300
+
+  # ---------------------------------------------------------------------------
+  # Job 3 - build the Docker image, scan it with Trivy, and (main only) push it to ECR.
+  # needs: test (NOT sonarqube): sonarqube is skipped on PRs, and a job that
+  # needs a skipped job is skipped too -> images would never be checked on PRs.
+  # Runs in parallel with the SonarQube job.
+  # ---------------------------------------------------------------------------
+  image:
+    name: Docker build, Trivy scan, push
+    needs: test
+    runs-on: ubuntu-latest # Docker is already installed on GitHub's Ubuntu runners
+    timeout-minutes: 15
+
+    # Job-level permissions REPLACE the top-level ones, so contents: read is repeated.
+    permissions:
+      contents: read
+      id-token: write # allowed to ask GitHub for the OIDC token -> AWS login without keys
+
+    # Give the tag to the deploy jobs: they deploy exactly this image
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      # Tag = first 7 characters of the commit SHA (e.g. 3f9c2a1). ${{ }} cannot cut strings,
+      # so bash does it.
+      #   $GITHUB_ENV    -> TAG usable in the LATER STEPS of this job
+      #   $GITHUB_OUTPUT -> "tag" usable by OTHER JOBS (via outputs: above)
+      - name: Set image tag
+        id: tag
+        run: |
+          echo "TAG=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Build image
+        run: docker build -t "task-api:$TAG" .
+
+      # Trivy is pinned to a commit SHA, not a tag: tags can be moved to other code
+      # (this action had exactly that supply-chain attack in 2026).
+
+      # 1. GATE - the IMAGE: OS packages of the base image (alpine) + node_modules inside it.
+      #    Fails the job on HIGH/CRITICAL vulnerabilities that already have a fix.
+      #    A failed scan stops the job here -> the image is NEVER pushed.
+      - name: Trivy - scan the image (gate)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: task-api:${{ env.TAG }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true # no fix available yet = nothing you can do today
+          format: table        # readable in the job log
+          exit-code: "1"       # 1 = fail the job when something is found
+
+      # 2. REPORT ONLY - the REPO: package-lock.json, Dockerfile misconfigurations,
+      #    leaked secrets, Terraform + Helm files. exit-code 0 = never fails.
+      - name: Trivy - scan the repository (report only)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: "0"
+          skip-setup-trivy: true # Trivy is already installed by the previous step
+
+      # ---- From here: main only. PRs stop after the scans. ----
+
+      # OIDC: GitHub token -> AWS checks the trust policy of the deploy role -> 1-hour credentials
+      - name: Log in to AWS (OIDC)
+        if: github.event_name == 'push'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Log in to ECR (docker login)
+        if: github.event_name == 'push'
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # ECR_REPOSITORY = full URL, e.g. 123456789012.dkr.ecr.ap-south-1.amazonaws.com/task-api
+      # The repo is IMMUTABLE: pushing an existing tag fails -> skip if it is already there
+      # (happens when you click "Re-run" on the same commit).
+      - name: Push image to ECR
+        if: github.event_name == 'push'
+        env:
+          REPO: ${{ vars.ECR_REPOSITORY }}
+        run: |
+          if aws ecr describe-images --repository-name "${REPO#*/}" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "$REPO:$TAG already exists - not pushing again"
+          else
+            docker tag "task-api:$TAG" "$REPO:$TAG"
+            docker push "$REPO:$TAG"
+          fi
+
+
+
+
+  # ---------------------------------------------------------------------------
+  # Jobs 4-6 - deploy the SAME image to dev -> staging -> prod.
+  # Build once, deploy many: prod runs exactly the image that passed staging.
+  #
+  # environment: <name> = GitHub Settings -> Environments.
+  #   production has "Required reviewers" -> the job WAITS until you click Approve.
+  # ---------------------------------------------------------------------------
+  deploy-dev:
+    name: Deploy to dev
+    needs: [image, sonarqube] # image is in ECR AND the quality gate passed
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout code # for the Helm chart in deploy/helm
+        uses: actions/checkout@v7
+
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v4.3.2
+
+      - name: Log in to AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Writes ~/.kube/config -> kubectl and helm now talk to the EKS cluster
+      - name: Connect to EKS
+        run: aws eks update-kubeconfig --name "${{ vars.EKS_CLUSTER }}" --region "${{ vars.AWS_REGION }}"
+
+      # upgrade --install = install the first time, upgrade every time after
+      # --wait                = wait until the new pods are Ready
+      # --rollback-on-failure = pods never Ready within 5 min -> Helm goes back to the old version
+      - name: Helm deploy
+        run: |
+          helm upgrade --install task-api deploy/helm \
+            --namespace dev \
+            -f deploy/helm/values-dev.yml \
+            --set image.repository="${{ vars.ECR_REPOSITORY }}" \
+            --set image.tag="${{ needs.image.outputs.tag }}" \
+            --wait --rollback-on-failure --timeout 5m
+
+  deploy-staging:
+    name: Deploy to staging + smoke test
+    needs: [image, deploy-dev]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v4.3.2
+
+      - name: Log in to AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Connect to EKS
+        run: aws eks update-kubeconfig --name "${{ vars.EKS_CLUSTER }}" --region "${{ vars.AWS_REGION }}"
+
+      - name: Helm deploy
+        run: |
+          helm upgrade --install task-api deploy/helm \
+            --namespace staging \
+            -f deploy/helm/values-staging.yml \
+            --set image.repository="${{ vars.ECR_REPOSITORY }}" \
+            --set image.tag="${{ needs.image.outputs.tag }}" \
+            --wait --rollback-on-failure --timeout 5m
+
+      # Fails (exit 1) -> this job fails -> deploy-prod never starts
+      - name: Smoke test
+        run: bash scripts/smoke-test.sh staging "${{ needs.image.outputs.tag }}"
+
+  deploy-prod:
+    name: Deploy to prod
+    needs: [image, deploy-staging]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production # Required reviewers -> waits for your approval
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v4.3.2
+
+      - name: Log in to AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Connect to EKS
+        run: aws eks update-kubeconfig --name "${{ vars.EKS_CLUSTER }}" --region "${{ vars.AWS_REGION }}"
+
+      - name: Helm deploy
+        run: |
+          helm upgrade --install task-api deploy/helm \
+            --namespace prod \
+            -f deploy/helm/values-prod.yml \
+            --set image.repository="${{ vars.ECR_REPOSITORY }}" \
+            --set image.tag="${{ needs.image.outputs.tag }}" \
+            --wait --rollback-on-failure --timeout 5m
+
+
